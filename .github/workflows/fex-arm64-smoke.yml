@@ -1,0 +1,73 @@
+name: FEX ARM64 smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fex-smoke-test:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Install FEX from its official PPA
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common curl jq
+          sudo add-apt-repository --yes ppa:fex-emu/fex
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fex-emu-armv8.0
+
+      - name: Download official x86-64 root filesystem
+        shell: bash
+        run: |
+          ROOTFS_URL="$(
+            curl -fsSL https://raw.githubusercontent.com/FEX-Emu/RootFS/main/RootFS_links.json |
+            jq -r '.v1["Ubuntu 24.04 (SquashFS)"].URL'
+          )"
+
+          test "$ROOTFS_URL" != "null"
+
+          mkdir -p "$RUNNER_TEMP/fex-rootfs"
+
+          curl --fail --location --retry 3 \
+            "$ROOTFS_URL" \
+            -o "$RUNNER_TEMP/fex-rootfs/Ubuntu_24_04.sqsh"
+
+      - name: Test x86-64 execution through FEX
+        env:
+          FEX_ROOTFS: ${{ runner.temp }}/fex-rootfs/Ubuntu_24_04.sqsh
+        run: |
+          FEX /usr/bin/uname -m | tee x86-result.txt
+          grep -qx 'x86_64' x86-result.txt
+
+      - name: Prepare FEX bundle
+        shell: bash
+        run: |
+          mkdir -p bundle
+          cd bundle
+
+          apt-get download fex-emu-armv8.0
+
+          shopt -s nullglob
+          debs=(fex-emu-armv8.0_*.deb)
+          test "${#debs[@]}" -eq 1
+
+          dpkg-deb -x "${debs[0]}" fex
+
+          cp "$RUNNER_TEMP/fex-rootfs/Ubuntu_24_04.sqsh" .
+          cp ../x86-result.txt .
+
+          ldd fex/usr/bin/FEX > FEX-ldd.txt
+
+          echo "FEX ARM64 bundle prepared."
+
+      - name: Upload FEX bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fex-arm64-linuxwasm
+          path: bundle/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
