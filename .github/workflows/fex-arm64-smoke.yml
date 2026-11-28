@@ -56,7 +56,6 @@ jobs:
 
           dpkg-deb -x "${debs[0]}" fex
 
-          cp "$RUNNER_TEMP/fex-rootfs/Ubuntu_24_04.sqsh" .
           cp ../x86-result.txt .
 
           ldd fex/usr/bin/FEX > FEX-ldd.txt
