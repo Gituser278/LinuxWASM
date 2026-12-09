@@ -175,6 +175,13 @@ export default defineConfig({
 		// there must not reload an open dev page, which would end its VM.
 		watch: { ignored: ["**/.output/**", "**/.vercel/**", "**/kernel/page/**"] },
 	},
+	nitro: {
+  routeRules: {
+    "/debian-mirror/**": {
+      proxy: "https://deb.debian.org/**",
+    },
+  },
+},
 	build: { target: "esnext" },
 	// profile.html: the defaults profiler (src/profile.ts), and smp-probe.html:
 	// the SMP slowdown probe (src/smp-probe.ts), pages of their own. Nitro

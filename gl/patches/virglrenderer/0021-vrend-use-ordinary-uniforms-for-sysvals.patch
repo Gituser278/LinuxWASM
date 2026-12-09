@@ -1,0 +1,277 @@
+From 1f8182566daaeb1a3f7a2664a88165580c8bf424 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@localhost>
+Date: Sat, 28 Nov 2026 23:35:58 +0000
+Subject: [PATCH] vrend: use ordinary uniforms for sysvals
+
+---
+ src/vrend/vrend_renderer.c | 142 +++++++++++++++++++++----------------
+ src/vrend/vrend_shader.c   |  15 ++--
+ 2 files changed, 85 insertions(+), 72 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 4c0cfe4..071367e 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -434,7 +434,7 @@ struct global_renderer_state {
+    uint32_t host_gl_errors;
+ };
+ 
+-struct sysval_uniform_block {
++struct sysval_uniform_data {
+    GLfloat clipp[VIRGL_NUM_CLIP_PLANES][4];
+    GLuint stipple_pattern[VREND_POLYGON_STIPPLE_SIZE][4];
+    GLfloat winsys_adjust_y;
+@@ -503,10 +503,13 @@ struct vrend_linked_shader_program {
+ 
+    GLuint *attrib_locs;
+ 
+-   GLuint separate_virgl_block_id[PIPE_SHADER_TYPES];
+-   GLuint virgl_block_bind;
++   GLint sysval_clipp_loc[PIPE_SHADER_TYPES][VIRGL_NUM_CLIP_PLANES];
++   GLint sysval_stipple_pattern_loc[PIPE_SHADER_TYPES][VREND_POLYGON_STIPPLE_SIZE];
++   GLint sysval_winsys_adjust_y_loc[PIPE_SHADER_TYPES];
++   GLint sysval_alpha_ref_val_loc[PIPE_SHADER_TYPES];
++   GLint sysval_clip_plane_enabled_loc[PIPE_SHADER_TYPES];
++   GLint sysval_drawid_base_loc[PIPE_SHADER_TYPES];
+    uint32_t sysvalue_data_cookie;
+-   GLuint ubo_sysval_buffer_id;
+ 
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+    GLint *img_locs[PIPE_SHADER_TYPES];
+@@ -838,7 +841,7 @@ struct vrend_sub_context {
+    int prim_mode;
+    bool drawing;
+    struct vrend_context *parent;
+-   struct sysval_uniform_block sysvalue_data;
++   struct sysval_uniform_data sysvalue_data;
+    uint32_t sysvalue_data_cookie;
+    uint32_t current_program_id;
+    uint32_t current_pipeline_id;
+@@ -1796,42 +1799,31 @@ static unsigned bind_ubo_locs(struct vrend_linked_shader_program *sprog,
+    return next_ubo_id;
+ }
+ 
+-static void bind_virgl_block_loc(struct vrend_linked_shader_program *sprog,
+-                                 enum pipe_shader_type shader_type,
+-                                 GLuint virgl_block_ubo_id)
++static void bind_sysval_uniform_locs(struct vrend_linked_shader_program *sprog,
++                                      enum pipe_shader_type shader_type)
+ {
+-   sprog->separate_virgl_block_id[shader_type] =
+-      vrend_get_uniform_block_index(sprog, "VirglBlock", shader_type);
+-
+-   if (sprog->separate_virgl_block_id[shader_type] != GL_INVALID_INDEX) {
+-      bool created_virgl_block_buffer = false;
+-
+-      if (sprog->virgl_block_bind == GL_INVALID_INDEX) {
+-         sprog->virgl_block_bind = virgl_block_ubo_id;
+-         if (sprog->ubo_sysval_buffer_id == GL_INVALID_INDEX) {
+-             glGenBuffers(1, &sprog->ubo_sysval_buffer_id);
+-             created_virgl_block_buffer = true;
+-         }
+-      }
+-
+-      vrend_set_active_pipeline_stage(sprog, shader_type);
+-      vrend_uniform_block_binding(sprog, shader_type,
+-                                  sprog->separate_virgl_block_id[shader_type],
+-                                  sprog->virgl_block_bind);
++   char name[64];
+ 
+-      GLint virgl_block_size;
+-      int prog_id = sprog->is_pipeline ? sprog->ss[shader_type]->program_id :
+-                                         sprog->id.program;
+-      glGetActiveUniformBlockiv(prog_id, sprog->separate_virgl_block_id[shader_type],
+-                                GL_UNIFORM_BLOCK_DATA_SIZE, &virgl_block_size);
+-      assert((size_t) virgl_block_size >= sizeof(struct sysval_uniform_block));
++   for (int i = 0; i < VIRGL_NUM_CLIP_PLANES; ++i) {
++      snprintf(name, sizeof(name), "clipp[%d]", i);
++      sprog->sysval_clipp_loc[shader_type][i] =
++         vrend_get_uniform_location(sprog, name, shader_type);
++   }
+ 
+-      if (created_virgl_block_buffer) {
+-         glBindBuffer(GL_UNIFORM_BUFFER, sprog->ubo_sysval_buffer_id);
+-         glBufferData(GL_UNIFORM_BUFFER, virgl_block_size, NULL, GL_DYNAMIC_DRAW);
+-         glBindBuffer(GL_UNIFORM_BUFFER, 0);
+-      }
++   for (int i = 0; i < VREND_POLYGON_STIPPLE_SIZE; ++i) {
++      snprintf(name, sizeof(name), "stipple_pattern[%d]", i);
++      sprog->sysval_stipple_pattern_loc[shader_type][i] =
++         vrend_get_uniform_location(sprog, name, shader_type);
+    }
++
++   sprog->sysval_winsys_adjust_y_loc[shader_type] =
++      vrend_get_uniform_location(sprog, "winsys_adjust_y", shader_type);
++   sprog->sysval_alpha_ref_val_loc[shader_type] =
++      vrend_get_uniform_location(sprog, "alpha_ref_val", shader_type);
++   sprog->sysval_clip_plane_enabled_loc[shader_type] =
++      vrend_get_uniform_location(sprog, "clip_plane_enabled", shader_type);
++   sprog->sysval_drawid_base_loc[shader_type] =
++      vrend_get_uniform_location(sprog, "drawid_base", shader_type);
+ }
+ 
+ static void rebind_ubo_and_sampler_locs(struct vrend_linked_shader_program *sprog,
+@@ -1853,15 +1845,13 @@ static void rebind_ubo_and_sampler_locs(struct vrend_linked_shader_program *spro
+          sprog->ss[shader_type]->last_pipeline_id = sprog->id.pipeline;
+    }
+ 
+-   /* Now `next_ubo_id` is the last ubo id, which is used for the VirglBlock. */
+-   sprog->virgl_block_bind = GL_INVALID_INDEX;
+    for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
+         shader_type <= last_shader;
+         shader_type++) {
+       if (!sprog->ss[shader_type])
+          continue;
+ 
+-      bind_virgl_block_loc(sprog, shader_type, next_ubo_id);
++      bind_sysval_uniform_locs(sprog, shader_type);
+    }
+ }
+ 
+@@ -2204,8 +2194,6 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+ 
+    list_addtail(&sprog->head, &sub_ctx->gl_programs[vs->id & VREND_PROGRAM_NQUEUE_MASK]);
+ 
+-   sprog->virgl_block_bind = GL_INVALID_INDEX;
+-   sprog->ubo_sysval_buffer_id = GL_INVALID_INDEX;
+    sprog->sysvalue_data_cookie = UINT32_MAX;
+ 
+    vrend_use_program(sprog);
+@@ -2295,10 +2283,6 @@ static void vrend_destroy_program(struct vrend_linked_shader_program *ent)
+    if (ent->ref_context && ent->ref_context->prog == ent)
+       ent->ref_context->prog = NULL;
+ 
+-   if (ent->ubo_sysval_buffer_id != GL_INVALID_INDEX) {
+-       glDeleteBuffers(1, &ent->ubo_sysval_buffer_id);
+-   }
+-
+    if (ent->is_pipeline)
+        glDeleteProgramPipelines(1, &ent->id.pipeline);
+    else
+@@ -5794,18 +5778,54 @@ static void vrend_draw_bind_images_shader(struct vrend_sub_context *sub_ctx, int
+ }
+ 
+ static void
+-vrend_fill_sysval_uniform_block (struct vrend_sub_context *sub_ctx)
++vrend_fill_sysval_uniforms(struct vrend_sub_context *sub_ctx)
+ {
+-   if (sub_ctx->prog->virgl_block_bind == GL_INVALID_INDEX)
++   struct vrend_linked_shader_program *prog = sub_ctx->prog;
++
++   if (sub_ctx->sysvalue_data_cookie == prog->sysvalue_data_cookie)
+       return;
+ 
+-   if (sub_ctx->sysvalue_data_cookie != sub_ctx->prog->sysvalue_data_cookie) {
+-      glBindBuffer(GL_UNIFORM_BUFFER, sub_ctx->prog->ubo_sysval_buffer_id);
+-      glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(struct sysval_uniform_block),
+-                      &sub_ctx->sysvalue_data);
+-      glBindBuffer(GL_UNIFORM_BUFFER, 0);
+-      sub_ctx->prog->sysvalue_data_cookie = sub_ctx->sysvalue_data_cookie;
++   for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
++        shader_type <= sub_ctx->last_shader_idx;
++        shader_type++) {
++      if (!prog->ss[shader_type])
++         continue;
++
++      vrend_set_active_pipeline_stage(prog, shader_type);
++
++      for (int i = 0; i < VIRGL_NUM_CLIP_PLANES; ++i) {
++         GLint loc = prog->sysval_clipp_loc[shader_type][i];
++         if (loc >= 0)
++            glUniform4fv(loc, 1, sub_ctx->sysvalue_data.clipp[i]);
++      }
++
++      for (int i = 0; i < VREND_POLYGON_STIPPLE_SIZE; ++i) {
++         GLint loc = prog->sysval_stipple_pattern_loc[shader_type][i];
++         if (loc >= 0)
++            glUniform1uiv(loc, 1,
++                          &sub_ctx->sysvalue_data.stipple_pattern[i][0]);
++      }
++
++      GLint loc = prog->sysval_winsys_adjust_y_loc[shader_type];
++      if (loc >= 0)
++         glUniform1f(loc, sub_ctx->sysvalue_data.winsys_adjust_y);
++
++      loc = prog->sysval_alpha_ref_val_loc[shader_type];
++      if (loc >= 0)
++         glUniform1f(loc, sub_ctx->sysvalue_data.alpha_ref_val);
++
++      loc = prog->sysval_clip_plane_enabled_loc[shader_type];
++      if (loc >= 0)
++         glUniform1i(loc,
++                     sub_ctx->sysvalue_data.clip_plane_enabled != 0.0f);
++
++      loc = prog->sysval_drawid_base_loc[shader_type];
++      if (loc >= 0)
++         glUniform1i(loc, sub_ctx->sysvalue_data.drawid_base);
+    }
++
++   prog->sysvalue_data_cookie = sub_ctx->sysvalue_data_cookie;
++   vrend_set_active_pipeline_stage(prog, PIPE_SHADER_FRAGMENT);
+ }
+ 
+ static void vrend_draw_bind_objects(struct vrend_sub_context *sub_ctx, bool new_program)
+@@ -5831,11 +5851,6 @@ static void vrend_draw_bind_objects(struct vrend_sub_context *sub_ctx, bool new_
+       }
+    }
+ 
+-   if (sub_ctx->prog->virgl_block_bind != GL_INVALID_INDEX)
+-      glBindBufferRange(GL_UNIFORM_BUFFER, sub_ctx->prog->virgl_block_bind,
+-                        sub_ctx->prog->ubo_sysval_buffer_id,
+-                        0, sizeof(struct sysval_uniform_block));
+-
+    vrend_draw_bind_abo_shader(sub_ctx);
+ 
+    vrend_set_active_pipeline_stage(sub_ctx->prog, PIPE_SHADER_FRAGMENT);
+@@ -6233,7 +6248,7 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+    }
+ 
+    vrend_draw_bind_objects(sub_ctx, program_select_result == PROGRAMM_NEW);
+-   vrend_fill_sysval_uniform_block(sub_ctx);
++   vrend_fill_sysval_uniforms(sub_ctx);
+ 
+    if (has_feature(feat_gles31_vertex_attrib_binding)) {
+       if (sub_ctx->ve) {
+@@ -13019,9 +13034,10 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+ 
+    if (has_feature(feat_ubo)) {
+       glGetIntegerv(GL_MAX_VERTEX_UNIFORM_BLOCKS, &max);
+-      /* GL_MAX_VERTEX_UNIFORM_BLOCKS is omitting the ordinary uniform block, add it
+-       * also reduce by 1 as we might generate a VirglBlock helper uniform block */
+-      caps->v1.max_uniform_blocks = max + 1 - 1;
++      /* The capset includes the ordinary uniform block. Sysvals are plain
++       * uniforms now, so no UBO binding is reserved for VirglBlock.
++       */
++      caps->v1.max_uniform_blocks = max + 1;
+    }
+ 
+    if (has_feature(feat_depth_clamp))
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 425dba7..389dc17 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -8043,15 +8043,12 @@ static void emit_required_sysval_uniforms(struct vrend_strbuf *block, uint32_t m
+    if (!mask)
+       return;
+ 
+-   strbuf_append(block, "layout (std140) uniform VirglBlock {\n");
+-   strbuf_append(block, "\tvec4 clipp[8];\n");
+-   strbuf_appendf(block, "\tuint stipple_pattern[%d];\n", VREND_POLYGON_STIPPLE_SIZE);
+-   strbuf_append(block, "\tfloat winsys_adjust_y;\n");
+-   strbuf_append(block, "\tfloat alpha_ref_val;\n");
+-   strbuf_append(block, "\tbool clip_plane_enabled;\n");
+-   strbuf_append(block, "\tint drawid_base;\n");
+-   strbuf_append(block, "};\n");
+-
++   strbuf_append(block, "uniform vec4 clipp[8];\n");
++   strbuf_appendf(block, "uniform uint stipple_pattern[%d];\n", VREND_POLYGON_STIPPLE_SIZE);
++   strbuf_append(block, "uniform float winsys_adjust_y;\n");
++   strbuf_append(block, "uniform float alpha_ref_val;\n");
++   strbuf_append(block, "uniform bool clip_plane_enabled;\n");
++   strbuf_append(block, "uniform int drawid_base;\n");
+ }
+ 
+ static int compare_sid(const void *lhs, const void *rhs)
+-- 
+2.56.0
+
